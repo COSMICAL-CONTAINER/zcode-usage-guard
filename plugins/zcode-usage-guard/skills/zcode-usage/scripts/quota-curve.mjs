@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   bjFmt, bjDayStartMs, readSamples, get, findCred, setCred, forecastWindow,
   parseModelUsage, parseToolUsage, estimateCostCny, costBreakdownCny, peakHourShareCny,
@@ -263,6 +263,10 @@ async function main() {
   });
 }
 
-const isMain = process.argv[1]
-  && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+// 入口判定与 zcode-usage.mjs 相同:优先 import.meta.main,旧版 Node 回退为两侧取真实路径后比较
+// (数据目录经 Junction/symlink 迁移后,import.meta.url 是物理路径而 argv 是调用方给的路径)
+const realPath = (p) => { try { return fs.realpathSync.native(p); } catch { return ''; } };
+const isMain = import.meta.main === true
+  || (!!process.argv[1]
+    && realPath(fileURLToPath(import.meta.url)) === realPath(path.resolve(process.argv[1])));
 if (isMain) main();

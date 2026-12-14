@@ -1,4 +1,4 @@
-# zcode-usage-guard — 0.5.3
+# zcode-usage-guard — 0.5.4
 
 [中文](README.md) · English
 
@@ -80,7 +80,7 @@ API-key fallback UI with provider picker, credential auto-detection order (args 
 ## Tests & changelog
 
 ```bash
-node --test plugins/zcode-usage-guard/skills/zcode-usage/scripts/*.test.mjs   # 46 green
+node --test plugins/zcode-usage-guard/skills/zcode-usage/scripts/*.test.mjs   # 51 green
 ```
 
 Full changelog in [README.md](README.md#更新日志) (Chinese).

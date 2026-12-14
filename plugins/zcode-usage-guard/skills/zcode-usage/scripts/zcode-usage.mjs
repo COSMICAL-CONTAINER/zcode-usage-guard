@@ -25,7 +25,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 const nodeRequire = createRequire(import.meta.url);
 import { spawn } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -1272,8 +1272,13 @@ async function main() {
 }
 
 // 仅作为可执行入口时运行(main 之外无副作用),供 zcode-usage.test.mjs 安全 import
-const isMain = process.argv[1]
-  && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+// 入口判定:Node 22.18 / 24.2 起有官方的 import.meta.main;旧版 Node 上它是 undefined,回退为把模块
+// 自身路径与入口路径都取真实路径后比较。不能只比拼写——数据目录被 symlink / Junction 迁移后
+// import.meta.url 是物理路径而 argv[1] 是逻辑路径,拼写永远不等,main 会静默不跑
+const realPath = (p) => { try { return fs.realpathSync.native(p); } catch { return ''; } };
+const isMain = import.meta.main === true
+  || (!!process.argv[1]
+    && realPath(fileURLToPath(import.meta.url)) === realPath(path.resolve(process.argv[1])));
 if (isMain) {
   main().catch((e) => {
     console.error('查询失败:', e.message);
