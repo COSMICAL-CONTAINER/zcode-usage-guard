@@ -89,44 +89,6 @@ test('peakOf:按桶标签归类高峰;畸形标签跳过;空响应归零', () =>
   );
 });
 
-// ---- 周期历史:missingCycleEnds ----
-import { missingCycleEnds } from './zcode-usage.mjs';
-
-test('missingCycleEnds:从最近已完成周期往前补录,不含未结束的当前周期', () => {
-  const now = 1_000_000_000_000;
-  const cycle = 5 * 3600_000;
-  const nextReset = now + 2 * 3600_000; // 当前周期还剩 2 小时
-  const ends = missingCycleEnds(nextReset, cycle, 0, 2, now);
-  assert.deepEqual(ends, [nextReset - cycle, nextReset - 2 * cycle]);
-});
-
-test('missingCycleEnds:尊重 lastEnd,不重复补录', () => {
-  const now = 1_000_000_000_000;
-  const cycle = 5 * 3600_000;
-  const nextReset = now + 3600_000;
-  const lastEnd = nextReset - cycle; // 最近一个已补录
-  const ends = missingCycleEnds(nextReset, cycle, lastEnd, 2, now);
-  // 该周期已在记录里(lastEnd),更旧的周期按时间顺序不回填 → 无需补录
-  assert.deepEqual(ends, []);
-});
-
-test('missingCycleEnds:maxBack 限制回填数量', () => {
-  const now = 1_000_000_000_000;
-  const ends = missingCycleEnds(now, 5 * 3600_000, 0, 2, now);
-  assert.equal(ends.length, 2);
-});
-
-test('missingCycleEnds:结清等待——最新周期没到点时一个都不取,不越过它回填更旧的', () => {
-  const now = 1_000_000_000_000;
-  const cycle = 5 * 3600_000;
-  const nextReset = now + 3 * 3600_000; // 最近一个周期 2 小时前结束
-  const settle = 2 * 60_000;
-  assert.deepEqual(missingCycleEnds(nextReset, cycle, 0, 2, nextReset - cycle + 60_000, settle), []); // 刚结束 1 分钟
-  assert.deepEqual(missingCycleEnds(nextReset, cycle, 0, 2, nextReset - cycle + settle, settle), [nextReset - cycle, nextReset - 2 * cycle]);
-  // 不带 settle 时保持原语义:周期一结束即可补录(连同此前未记录的那个,最多 maxBack 个)
-  assert.deepEqual(missingCycleEnds(nextReset, cycle, 0, 2, nextReset - cycle, 0), [nextReset - cycle, nextReset - 2 * cycle]);
-});
-
 // ---- 本机消耗:localUsageToday ----
 import { localUsageToday } from './zcode-usage.mjs';
 
@@ -271,115 +233,196 @@ test('localSqliteStats:总时长 = 首字 的样本算首字、不算解码;没�
   assert.deepEqual(await localSqliteStats(10, path.join(dir, 'no-such.sqlite')), null);
 });
 
-// ---- 周期历史落盘:recordHistory(悬浮窗每次刷新带 --history 调用;官方接口用假的,全程离线) ----
-import { recordHistory } from './zcode-usage.mjs';
+// ---- 周期历史:windowUsage / recordHistory(悬浮窗每次刷新带 --history 调用;官方接口用假的,全程离线) ----
+// 时间轴(北京时间,2026-09-11 是周五):窗口从重置后的首次请求起算,末端带几秒漂移
+//   W1 [09-11 09:00:03 ~ 14:00:03]  W2 [14:00:05 ~ 19:00:05]  W3 [19:00:07 ~ 09-12 00:00:07](跨零点)  W4 [00:00:10 ~ 05:00:10]
+import { recordHistory, windowUsage } from './zcode-usage.mjs';
 
 const CYCLE_MS = 5 * 3600_000;
-const NEXT_RESET = Date.parse('2026-09-11T15:00:00+08:00');
-const E1 = NEXT_RESET - CYCLE_MS; // 最近一个已结束的周期
-const E0 = NEXT_RESET - 2 * CYCLE_MS;
+const BJ = (s) => Date.parse(s + '+08:00');
+const E_W1 = BJ('2026-09-11T14:00:03');
+const E_W2 = BJ('2026-09-11T19:00:05');
+const E_W3 = BJ('2026-09-12T00:00:07');
+const E_W4 = BJ('2026-09-12T05:00:10');
 const mkQuota = (nextReset) => ({ limits: [{ type: 'TOKENS_LIMIT', unit: 3, number: 5, nextResetTime: nextReset }] });
-const rowOf = (end) => ({ cycleStart: end - CYCLE_MS, cycleEnd: end, calls: 1, tokens: 1, peakCalls: 1, peakTokens: 1, recordedAt: 1 });
+const win = (end) => ({ cycleStart: end - CYCLE_MS, cycleEnd: end });
+const rowOf = (end) => ({ ...win(end), calls: 1, tokens: 1, peakCalls: 1, peakTokens: 1, recordedAt: 1 });
 const endsOf = (file) => fs.readFileSync(file, 'utf8').split('\n')
   .map((l) => { try { return JSON.parse(l).cycleEnd; } catch { return undefined; } }).filter((e) => e !== undefined);
-/** 假官方接口:记下每次被问区间的 endTime;endTime 在 failEnds 里的那次查失败 */
-function fakeUsage(failEnds = []) {
+const windowsOf = (file) => JSON.parse(fs.readFileSync(`${file}.windows.json`, 'utf8'));
+const hourFloor = (ms) => Math.floor((ms + 8 * 3600e3) / 3600e3) * 3600e3 - 8 * 3600e3; // 北京时间的整点
+const labelOf = (b) => new Date(b + 8 * 3600e3).toISOString().slice(0, 13).replace('T', ' ') + ':00';
+/** 假官方接口:按整小时桶返回 [起点所在小时 … 末端所在小时](接口两端的桶整个计入);
+ *  每个桶 tokens = 100×(几点+1)、次数 = 几点+1;totalUsage 是全部桶之和(含末端桶)。
+ *  记下每次被问的区间;failFor(start, end) 为真的那次查失败 */
+function fakeUsage(failFor = () => false) {
   const asked = [];
   const fetcher = async (p) => {
-    const end = Date.parse(new URL('http://local' + p).searchParams.get('endTime').replace(' ', 'T') + '+08:00');
-    asked.push(end);
-    if (failEnds.includes(end)) throw new Error('HTTP 500');
-    const calls = Math.round(end / 1000) % 100000;
-    return { x_time: [], modelCallCount: [], tokensUsage: [], totalUsage: { totalModelCallCount: calls, totalTokensUsage: calls * 1000 } };
+    const u = new URL('http://local' + p);
+    const start = Date.parse(u.searchParams.get('startTime').replace(' ', 'T') + '+08:00');
+    const end = Date.parse(u.searchParams.get('endTime').replace(' ', 'T') + '+08:00');
+    asked.push([start, end]);
+    if (failFor(start, end)) throw new Error('HTTP 500');
+    const x = [], tok = [], call = [];
+    for (let b = hourFloor(start); b <= hourFloor(end); b += 3600e3) {
+      x.push(labelOf(b));
+      tok.push(100 * (new Date(b + 8 * 3600e3).getUTCHours() + 1));
+      call.push(new Date(b + 8 * 3600e3).getUTCHours() + 1);
+    }
+    const sum = (a) => a.reduce((s, v) => s + v, 0);
+    return { x_time: x, tokensUsage: tok, modelCallCount: call,
+      totalUsage: { totalModelCallCount: sum(call), totalTokensUsage: sum(tok) } };
   };
   return { asked, fetcher };
 }
 const tmpFile = (name) => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cycle-history-')), name);
+const putWindows = (file, list) => fs.writeFileSync(`${file}.windows.json`, JSON.stringify(list));
 
-test('recordHistory:连续刷新不补录重复行(周期末端以全部记录的最大值为准)', async () => {
-  const file = tmpFile('usage-history.jsonl');
-  const now = E1 + 3 * 60_000; // 最近一个周期 3 分钟前结束
-  const u = fakeUsage();
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: now, fetcher: u.fetcher }), { appended: 2 });
-  assert.deepEqual(endsOf(file), [E1, E0]); // 一次回填两条:新→旧写入
-  assert.deepEqual(u.asked, [E1, E0]);
-  const before = fs.readFileSync(file, 'utf8');
-  // 回归点:0.5.4 把文件最后一行当最新(那是较旧的 E0),第二次刷新把 E1 再写一遍 → [E1, E0, E1]
-  const u2 = fakeUsage();
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: now + 60_000, fetcher: u2.fetcher }), { appended: 0 });
-  assert.deepEqual(u2.asked, []); // 没有新周期就不发请求
-  assert.equal(fs.readFileSync(file, 'utf8'), before);
+// W1 = 09~13 时五个桶:tokens 1000+1100+1200+1300+1400,次数 10+11+12+13+14;14 时桶只沾 3 秒不算;周五 14 时不在选中桶里 → 高峰 0
+const ROW_W1 = { cycleStart: E_W1 - CYCLE_MS, cycleEnd: E_W1, calls: 60, tokens: 6000, peakCalls: 0, peakTokens: 0 };
+
+test('windowUsage:只算与窗口重叠过半的小时桶;高峰只在选中的桶里算;序列缺失返回 null', () => {
+  const mu = {
+    x_time: ['2026-09-11 08:00', '2026-09-11 09:00', '2026-09-11 13:00', '2026-09-11 14:00', '2026-09-11 15:00', 'oops'],
+    tokensUsage: [9999, 1000, 1400, 1500, 1600, 7777],
+    modelCallCount: [99, 10, 14, 15, 16, 77],
+  };
+  // 窗口 [09:40 ~ 14:40]:09 时桶只沾 20 分钟不算,13/14 时桶算(14 时桶沾 40 分钟),15 时在窗口外
+  assert.deepEqual(windowUsage(mu, BJ('2026-09-11T09:40:00'), BJ('2026-09-11T14:40:00')),
+    { calls: 14 + 15, tokens: 1400 + 1500, peakCalls: 15, peakTokens: 1500 });
+  // 窗口 [13:20 ~ 13:40](不足一个桶):13 时桶沾 20 分钟,不到半小时 → 全 0
+  assert.deepEqual(windowUsage(mu, BJ('2026-09-11T13:20:00'), BJ('2026-09-11T13:40:00')), { calls: 0, tokens: 0, peakCalls: 0, peakTokens: 0 });
+  assert.equal(windowUsage({ totalUsage: {} }, 0, 1), null);
+  assert.equal(windowUsage(null, 0, 1), null);
 });
 
-test('recordHistory:文件里已有乱序/重复/残缺的旧记录时不重写,只补缺的那个周期', async () => {
-  // 旧→新、带重复、夹着坏行:都认得出 E1/E0 已落盘,一个字节不动
+test('recordHistory:进行中的窗口每次刷新记进旁路文件,过了零点才记账,每个周期只落一次盘', async () => {
+  const file = tmpFile('usage-history.jsonl');
+  let u = fakeUsage();
+  // 09-11 10:00:W1 进行中;W0(09:00 结束)没观测到就不记(观测口径,不按网格反推)
+  assert.deepEqual(await recordHistory(mkQuota(E_W1), file, { nowMs: BJ('2026-09-11T10:00:00'), fetcher: u.fetcher }), { appended: 0, waiting: 1 });
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(windowsOf(file), [win(E_W1)]);
+  // 15:00 / 20:00:W2、W3 相继进行中,今天的都不记
+  assert.deepEqual(await recordHistory(mkQuota(E_W2), file, { nowMs: BJ('2026-09-11T15:00:00'), fetcher: u.fetcher }), { appended: 0, waiting: 2 });
+  assert.deepEqual(await recordHistory(mkQuota(E_W3), file, { nowMs: BJ('2026-09-11T20:00:00'), fetcher: u.fetcher }), { appended: 0, waiting: 3 });
+  assert.deepEqual(u.asked, []); // 窗口进行期间零请求
+  // 09-12 00:05:W1/W2 结束于昨天,但零点后 10 分钟内官方数据未定稿,先不记
+  u = fakeUsage();
+  assert.deepEqual(await recordHistory(mkQuota(E_W3), file, { nowMs: BJ('2026-09-12T00:05:00'), fetcher: u.fetcher }), { appended: 0, waiting: 3 });
+  assert.deepEqual(u.asked, []);
+  // 00:20:W1、W2 记账(旧→新追加);W3 今天 00:00 才结束、W4 进行中,继续等
+  const t4 = BJ('2026-09-12T00:20:00');
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: t4, fetcher: u.fetcher }), { appended: 2, waiting: 2 });
+  assert.deepEqual(u.asked, [[E_W1 - CYCLE_MS, E_W1], [E_W2 - CYCLE_MS, E_W2]]);
+  // 回归点:0.5.5 及更早拿接口的 totalUsage 当周期用量,会把末端所在的 14 时桶整个带上(W1 → 7500 而不是 6000)
+  const rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(rows[0], { ...ROW_W1, recordedAt: t4 });
+  assert.deepEqual(rows[1], { cycleStart: E_W2 - CYCLE_MS, cycleEnd: E_W2, calls: 85, tokens: 8500, peakCalls: 66, peakTokens: 6600, recordedAt: t4 });
+  assert.deepEqual(windowsOf(file), [win(E_W3), win(E_W4)]);
+  // 再刷一次:不重复、不发请求
+  const before = fs.readFileSync(file, 'utf8');
+  u = fakeUsage();
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: BJ('2026-09-12T00:21:00'), fetcher: u.fetcher }), { appended: 0, waiting: 2 });
+  assert.deepEqual(u.asked, []);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  // 次日:跨零点的 W3 与 W4 记账
+  assert.deepEqual(await recordHistory(mkQuota(BJ('2026-09-13T05:00:00')), file, { nowMs: BJ('2026-09-13T00:20:00'), fetcher: u.fetcher }), { appended: 2, waiting: 1 });
+  assert.deepEqual(endsOf(file), [E_W1, E_W2, E_W3, E_W4]);
+});
+
+test('recordHistory:末端漂了几秒的同一周期算记过(旁路文件里与已落盘的都对 1 分钟容差)', async () => {
+  const file = tmpFile('drift.jsonl');
+  // 已落盘的末端 14:01:29.082;旁路文件里另一次观测是 14:01:32.043(首次请求晚 3 秒)
+  const a = BJ('2026-09-11T14:01:29.082');
+  fs.writeFileSync(file, JSON.stringify(rowOf(a)) + '\n');
+  putWindows(file, [win(a + 2961)]);
+  const u = fakeUsage();
+  // 回归点:0.5.4/0.5.5 精确比末端,把漂了 3 秒的那个当成新周期再记一遍
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: BJ('2026-09-12T00:20:00'), fetcher: u.fetcher }), { appended: 0, waiting: 1 });
+  assert.deepEqual(u.asked, []);
+  assert.deepEqual(windowsOf(file), [win(E_W4)]);
+  // 进行中的窗口同理:同一次刷新给的 nextReset 漂了 2 秒,旁路文件里不变成两条
+  putWindows(file, [win(E_W4)]);
+  await recordHistory(mkQuota(E_W4 + 2000), file, { nowMs: BJ('2026-09-12T01:00:00'), fetcher: u.fetcher });
+  assert.deepEqual(windowsOf(file), [win(E_W4)]);
+});
+
+test('recordHistory:重置后先报的名义窗口被换锚后的窗口盖住 → 只记后者,不重复计', async () => {
+  const file = tmpFile('reanchor.jsonl');
+  const reset = BJ('2026-09-11T08:05:16'); // 上一个窗口在此重置,之后闲置
+  const nominal = reset + CYCLE_MS; // 官方先报的名义窗口 [08:05:16 ~ 13:05:16]
+  const firstUse = BJ('2026-09-11T08:18:27'); // 08:18:27 才有首个请求 → 窗口换锚为 [08:18:27 ~ 13:18:27]
+  const u = fakeUsage();
+  await recordHistory(mkQuota(nominal), file, { nowMs: BJ('2026-09-11T08:06:00'), fetcher: u.fetcher });
+  await recordHistory(mkQuota(firstUse + CYCLE_MS), file, { nowMs: BJ('2026-09-11T08:20:00'), fetcher: u.fetcher });
+  assert.equal(windowsOf(file).length, 2);
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: BJ('2026-09-12T00:20:00'), fetcher: u.fetcher }), { appended: 1, waiting: 1 });
+  assert.deepEqual(u.asked, [[firstUse, firstUse + CYCLE_MS]]);
+  const rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  // [08:18:27 ~ 13:18:27]:08 时桶沾 41 分钟算,13 时桶沾 18 分钟不算(次数 = 几点+1:9+10+11+12+13)
+  assert.deepEqual(rows.map((r) => [r.cycleStart, r.cycleEnd, r.calls, r.tokens]), [[firstUse, firstUse + CYCLE_MS, 55, 5500]]);
+});
+
+test('recordHistory:查询失败——查到的照常落盘,查不到的和比它新的留到下次刷新,不重复', async () => {
+  const file = tmpFile('fail.jsonl');
+  putWindows(file, [win(E_W1 - CYCLE_MS), win(E_W1), win(E_W2)]); // 三个窗口都已结束于昨天
+  const t = BJ('2026-09-12T00:20:00');
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: t, fetcher: fakeUsage((s, e) => e === E_W1).fetcher }), { appended: 1, waiting: 3 });
+  assert.deepEqual(endsOf(file), [E_W1 - CYCLE_MS]);
+  assert.deepEqual(windowsOf(file), [win(E_W1), win(E_W2), win(E_W4)]);
+  // 下次刷新接口恢复:W1、W2 补上,顺序旧→新
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: t + 60_000, fetcher: fakeUsage().fetcher }), { appended: 2, waiting: 1 });
+  assert.deepEqual(endsOf(file), [E_W1 - CYCLE_MS, E_W1, E_W2]);
+  assert.deepEqual(windowsOf(file), [win(E_W4)]);
+});
+
+test('recordHistory:旧文件里有乱序/重复/残缺的旧记录时不重写;同一周期不因它们再记一遍', async () => {
   for (const text of [
-    [E0, E1].map((e) => JSON.stringify(rowOf(e))).join('\n') + '\n',
-    [E1, E0, E1].map((e) => JSON.stringify(rowOf(e))).join('\n') + '\n',
-    '{"cycleEnd": oops\n' + JSON.stringify(rowOf(E0)) + '\n' + JSON.stringify(rowOf(E1)) + '\n',
+    [E_W1 - CYCLE_MS, E_W1].map((e) => JSON.stringify(rowOf(e))).join('\n') + '\n',
+    [E_W1, E_W1 - CYCLE_MS, E_W1].map((e) => JSON.stringify(rowOf(e))).join('\n') + '\n',
+    '{"cycleEnd": oops\n' + JSON.stringify(rowOf(E_W1 - CYCLE_MS)) + '\n' + JSON.stringify(rowOf(E_W1)), // 夹坏行、末尾无换行
   ]) {
     const file = tmpFile('old.jsonl');
     fs.writeFileSync(file, text);
+    putWindows(file, [win(E_W1)]);
     const u = fakeUsage();
-    assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: E1 + 3 * 60_000, fetcher: u.fetcher }), { appended: 0 });
+    assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: BJ('2026-09-12T00:20:00'), fetcher: u.fetcher }), { appended: 0, waiting: 1 });
     assert.deepEqual(u.asked, []);
-    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.equal(fs.readFileSync(file, 'utf8'), text); // 一个字节不动
   }
-  // 只有较旧的 E0:补 E1 一次
-  const file = tmpFile('gap.jsonl');
-  fs.writeFileSync(file, JSON.stringify(rowOf(E0)) + '\n');
-  const u = fakeUsage();
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: E1 + 3 * 60_000, fetcher: u.fetcher }), { appended: 1 });
-  assert.deepEqual(endsOf(file), [E0, E1]);
-});
-
-test('recordHistory:回填中途查询失败——查到的照常落盘,查不到的不硬造,下次刷新不重复', async () => {
-  const file = tmpFile('fail.jsonl');
-  const now = E1 + 3 * 60_000;
-  // 较新的 E1 查到、较旧的 E0 查失败:只落 E1
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: now, fetcher: fakeUsage([E0]).fetcher }), { appended: 1 });
-  assert.deepEqual(endsOf(file), [E1]);
-  // 下次刷新:E1 不重复;E0 比已有记录旧,按时间顺序不回填
-  const u = fakeUsage();
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: now + 60_000, fetcher: u.fetcher }), { appended: 0 });
-  assert.deepEqual(u.asked, []);
-  assert.deepEqual(endsOf(file), [E1]);
-  // 最新那个周期就查失败:一条都不写、不建文件,留给下次刷新
-  const file2 = tmpFile('fail2.jsonl');
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file2, { nowMs: now, fetcher: fakeUsage([E1]).fetcher }), { appended: 0 });
-  assert.equal(fs.existsSync(file2), false);
-  // 下一个周期结束(末端 = 原 nextReset):只补这一个新的
-  const u3 = fakeUsage();
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET + CYCLE_MS), file, { nowMs: NEXT_RESET + 3 * 60_000, fetcher: u3.fetcher }), { appended: 1 });
-  assert.deepEqual(endsOf(file), [E1, NEXT_RESET]);
-});
-
-test('recordHistory:周期结束后等 2 分钟再落盘;长时间没运行只回填最近 2 个周期', async () => {
-  const file = tmpFile('settle.jsonl');
-  const u = fakeUsage();
-  // 刚结束 1 分钟:官方数字还没结清,先不记也不发请求
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: E1 + 60_000, fetcher: u.fetcher }), { appended: 0 });
-  assert.deepEqual(u.asked, []);
-  // 满 2 分钟:落盘
-  const now = E1 + 2 * 60_000 + 1000;
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: now, fetcher: u.fetcher }), { appended: 2 });
-  const rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  assert.deepEqual(rows.map((r) => r.cycleEnd), [E1, E0]);
-  assert.ok(rows.every((r) => r.recordedAt === now));
-  assert.deepEqual(rows[0], { ...rows[0], cycleStart: E1 - CYCLE_MS, calls: Math.round(E1 / 1000) % 100000, peakCalls: 0, peakTokens: 0 });
-  // 缺了 3 个周期才回来(当前周期到 NEXT_RESET + 5h 结束):只补最近 2 个,更旧的不回填
-  const file2 = tmpFile('back.jsonl');
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET + CYCLE_MS), file2, { nowMs: NEXT_RESET + 3 * 60_000, fetcher: fakeUsage().fetcher }), { appended: 2 });
-  assert.deepEqual(endsOf(file2), [NEXT_RESET, E1]);
-});
-
-test('recordHistory:旧文件末尾没有换行时,新记录另起一行、原有字节不动', async () => {
-  const file = tmpFile('nonl.jsonl');
-  const head = '{"cycleEnd": oops\n' + JSON.stringify(rowOf(E0)); // 坏行 + 一条没有结尾换行的旧记录
+  // 只记过较旧的那个:新的追加在后面,另起一行,原有字节不动
+  const file = tmpFile('append.jsonl');
+  const head = '{"cycleEnd": oops\n' + JSON.stringify(rowOf(E_W1 - CYCLE_MS));
   fs.writeFileSync(file, head);
-  assert.deepEqual(await recordHistory(mkQuota(NEXT_RESET), file, { nowMs: E1 + 3 * 60_000, fetcher: fakeUsage().fetcher }), { appended: 1 });
+  putWindows(file, [win(E_W1)]);
+  const t = BJ('2026-09-12T00:20:00');
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: t, fetcher: fakeUsage().fetcher }), { appended: 1, waiting: 1 });
   const after = fs.readFileSync(file, 'utf8');
-  assert.ok(after.startsWith(head + '\n'));
-  assert.ok(after.endsWith('\n'));
-  assert.deepEqual(endsOf(file), [E0, E1]);
+  assert.ok(after.startsWith(head + '\n') && after.endsWith('\n'));
+  assert.deepEqual(endsOf(file), [E_W1 - CYCLE_MS, E_W1]);
+  assert.deepEqual(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })[2], { ...ROW_W1, recordedAt: t });
+});
+
+test('recordHistory:接口只给 totalUsage 时退回它;结束超过 7 天没记成的窗口放弃;没有 5 小时池时不动文件', async () => {
+  const file = tmpFile('misc.jsonl');
+  putWindows(file, [win(E_W1)]);
+  const totalOnly = async () => ({ totalUsage: { totalModelCallCount: 7, totalTokensUsage: 700 } });
+  assert.deepEqual(await recordHistory(mkQuota(E_W4), file, { nowMs: BJ('2026-09-12T00:20:00'), fetcher: totalOnly }), { appended: 1, waiting: 1 });
+  assert.deepEqual(endsOf(file), [E_W1]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { cycleStart: E_W1 - CYCLE_MS, cycleEnd: E_W1, calls: 7, tokens: 700, peakCalls: 0, peakTokens: 0, recordedAt: BJ('2026-09-12T00:20:00') });
+  // 结束超过 7 天还没记成的窗口直接放弃、不发请求;3 天前的照常记
+  const file2 = tmpFile('stale.jsonl');
+  const now = BJ('2026-09-16T00:20:00');
+  const stale = BJ('2026-09-08T14:00:00');
+  const cur = BJ('2026-09-16T05:00:00');
+  putWindows(file2, [win(stale), win(E_W4)]);
+  const u = fakeUsage();
+  assert.deepEqual(await recordHistory(mkQuota(cur), file2, { nowMs: now, fetcher: u.fetcher }), { appended: 1, waiting: 1 });
+  assert.deepEqual(u.asked, [[E_W4 - CYCLE_MS, E_W4]]);
+  assert.deepEqual(windowsOf(file2), [win(cur)]);
+  // 没有 5 小时池:什么都不写
+  const file3 = tmpFile('nopool.jsonl');
+  assert.deepEqual(await recordHistory({ limits: [] }, file3, { nowMs: now, fetcher: u.fetcher }), { appended: 0, waiting: 0 });
+  assert.equal(fs.existsSync(`${file3}.windows.json`), false);
 });

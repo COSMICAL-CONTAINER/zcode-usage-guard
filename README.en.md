@@ -1,4 +1,4 @@
-# zcode-usage-guard — 0.5.5
+# zcode-usage-guard — 0.5.6
 
 [中文](README.md) · English
 
@@ -41,6 +41,7 @@ flowchart LR
 - **Sampling history** — every successful query appends a water-level observation (`~/.zcode/scripts/quota-samples.jsonl`). Observation-only semantics: no backfill, no interpolation, expired windows rejected. `--quota-history` prints per-cycle levels, a 7-day daily average and the burnout forecast.
 - **Speed line with local data only** — pure-decode tok/s = output tokens ÷ (duration − TTFT), median over the last 10 calls, read from ZCode's own sqlite usage DB (falls back to rollout JSONL when Node < 22.5: the 10 most recent calls by completion time across the 8 most recently modified session files). Plus cache-hit rate and TTFT (same sample; `--json` reports `decodeSamples` / `ttftSamples`). Zero network calls. The sample is cross-session, so it is a rough "how fast is this machine lately" — not a tool for comparing direct vs. relay routes or models; use per-request records for that.
 - **Offline fallback** — if a refresh fails but a previous one succeeded, the last good data stays on screen with a "⚠ 离线 · 更新于 <original time>" badge. Never fakes fresh data.
+- **Per-cycle ledger** (`usage-history.jsonl`, `--export-csv`) — one row per 5-hour window: the window's calls/tokens plus the weekday 14–18h peak share. Observation-only since 0.5.6: window boundaries come from the next-reset time seen while the window is active (the 5-hour window starts at the first request after a reset, not on a fixed grid); a row is written once, after the Beijing midnight boundary + 10 min (official hourly figures are not final on the same day); usage is summed from whole-hour buckets overlapping the window by at least half (the range API counts the start/end hour buckets in full); windows never observed are not back-filled. Rows written by older versions are left as they are.
 - **⚙ Settings panel** — three bordered groups, per-item ? tooltips, model-name/token-number formats, global hotkey, refresh interval, sampling toggle, session wake toggle; the 「额度告警」 master switch locks and disables thresholds/injection/resume together.
 
 ## Install
