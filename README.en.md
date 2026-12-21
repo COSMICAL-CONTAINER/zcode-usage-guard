@@ -1,4 +1,4 @@
-# zcode-usage-guard — 0.5.4
+# zcode-usage-guard — 0.5.5
 
 [中文](README.md) · English
 
@@ -39,7 +39,7 @@ flowchart LR
 
 - **Usage curves** — a dark ECharts page (local read-only server on 127.0.0.1) over the sampling history: today's default view, gradient fills, reset stitching, drag/double-click to inspect any range, monthly rollup, per-model bars with API-priced estimates, forecast dashed line. Open via the 📈 button on the widget.
 - **Sampling history** — every successful query appends a water-level observation (`~/.zcode/scripts/quota-samples.jsonl`). Observation-only semantics: no backfill, no interpolation, expired windows rejected. `--quota-history` prints per-cycle levels, a 7-day daily average and the burnout forecast.
-- **Speed line with local data only** — pure-decode tok/s = output tokens ÷ (duration − TTFT), median over the last 10 calls, read from ZCode's own sqlite usage DB (falls back to rollout JSONL when Node < 22.5). Plus cache-hit rate and TTFT. Zero network calls.
+- **Speed line with local data only** — pure-decode tok/s = output tokens ÷ (duration − TTFT), median over the last 10 calls, read from ZCode's own sqlite usage DB (falls back to rollout JSONL when Node < 22.5: the 10 most recent calls by completion time across the 8 most recently modified session files). Plus cache-hit rate and TTFT (same sample; `--json` reports `decodeSamples` / `ttftSamples`). Zero network calls. The sample is cross-session, so it is a rough "how fast is this machine lately" — not a tool for comparing direct vs. relay routes or models; use per-request records for that.
 - **Offline fallback** — if a refresh fails but a previous one succeeded, the last good data stays on screen with a "⚠ 离线 · 更新于 <original time>" badge. Never fakes fresh data.
 - **⚙ Settings panel** — three bordered groups, per-item ? tooltips, model-name/token-number formats, global hotkey, refresh interval, sampling toggle, session wake toggle; the 「额度告警」 master switch locks and disables thresholds/injection/resume together.
 

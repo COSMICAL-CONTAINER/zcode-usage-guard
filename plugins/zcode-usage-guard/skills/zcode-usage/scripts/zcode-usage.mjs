@@ -818,46 +818,65 @@ function writeStateFile(quota, file) {
 
 // ---------- 周期历史:把每个已完成 5 小时周期的用量补录进 JSONL ----------
 const qsRange = (startMs, endMs) => `?startTime=${encodeURIComponent(bjFmt(startMs))}&endTime=${encodeURIComponent(bjFmt(endMs))}`;
+// 周期结束后先等这么久再落盘:官方逐时数字在周期刚结束的一分钟内还会补量(实测约 8% 的周期如此,
+// 后一次读数中位高 1%、最高高 20%)。每个周期只落一次盘,记早了就把没结清的数字当成了定值
+const HISTORY_SETTLE_MS = 2 * 60_000;
 
-/** 需要补录的已完成周期末端列表:从最近一个往前数,只取已结束且晚于 lastEnd 的,最多 maxBack 个 */
-export function missingCycleEnds(nextReset, cycleMs, lastEnd, maxBack, nowMs) {
+/** 需要补录的已完成周期末端列表:从最近一个往前数,只取已结束(且过了结清等待 settleMs)、
+ *  晚于 lastEnd 的,最多 maxBack 个;新→旧排列。最近那个还没结束/没到结清等待时就一个都不取
+ *  (不越过它去回填更旧的,保证落盘顺序新→旧、下次刷新接着补它) */
+export function missingCycleEnds(nextReset, cycleMs, lastEnd, maxBack, nowMs, settleMs = 0) {
   const ends = [];
   for (let end = nextReset - cycleMs; end > lastEnd && ends.length < maxBack; end -= cycleMs) {
-    if (end <= nowMs) ends.push(end); // 当前周期(nextReset 处)尚未结束,不记录
+    if (end > nowMs - settleMs) break; // 当前周期(nextReset 处)尚未结束,或刚结束还没到结清等待
+    ends.push(end);
   }
   return ends;
 }
 
 /** 补录已完成周期的模型用量到 JSONL(假设周期连续;长期闲置造成的边界漂移以实际记录为准)。
- *  只在跨周期时发请求(通常 0-1 个新周期,最多回填 2 个),其余刷新零额外开销。 */
-async function recordHistory(quota, file) {
+ *  只在跨周期时发请求(通常 0-1 个新周期,最多回填 2 个),其余刷新零额外开销。
+ *  判重按**周期末端**对全文件进行:已有记录里的最大末端当作 lastEnd——文件可能是旧→新、新→旧
+ *  甚至带重复(0.5.4 及更早每次回填两条时按新→旧写,下次刷新却把最后一行当成最新,较新的那条
+ *  就被再写一遍)。只追加,不改写既有内容,旧历史(含坏行、重复行)原样保留。
+ *  回填中途查询失败:已查到的照常落盘,查不到的不硬造;更旧的周期按时间顺序不回填。
+ *  opts.nowMs / opts.fetcher / opts.maxBack 供离线测试注入;返回 { appended }。 */
+export async function recordHistory(quota, file, opts = {}) {
   const l = (quota.limits || []).find((x) => x.type !== 'TIME_LIMIT' && x.unit === 3);
-  if (!l || !(Number(l.nextResetTime) > 0)) return;
+  if (!l || !(Number(l.nextResetTime) > 0)) return { appended: 0 };
   const cycleMs = (Number(l.number) || 5) * 3600_000;
   const nextReset = Number(l.nextResetTime);
-  const records = fs.existsSync(file)
-    ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)
-      .map((x) => { try { return JSON.parse(x); } catch { return null; } }).filter(Boolean)
-    : [];
-  const lastEnd = records.length ? Number(records[records.length - 1].cycleEnd) : 0;
-  const ends = missingCycleEnds(nextReset, cycleMs, lastEnd, 2, Date.now());
+  const nowMs = opts.nowMs ?? Date.now();
+  const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  let lastEnd = 0;
+  for (const line of raw.split('\n')) {
+    let r;
+    try { r = JSON.parse(line); } catch { continue; }
+    const e = Number(r?.cycleEnd);
+    if (Number.isFinite(e) && e > lastEnd) lastEnd = e;
+  }
+  const ends = missingCycleEnds(nextReset, cycleMs, lastEnd, opts.maxBack ?? 2, nowMs, HISTORY_SETTLE_MS);
+  const out = [];
   for (const end of ends) {
     const start = end - cycleMs;
-    const mu = await get('/api/monitor/usage/model-usage' + qsRange(start, end)).catch(() => null);
+    const mu = await (opts.fetcher || get)('/api/monitor/usage/model-usage' + qsRange(start, end)).catch(() => null);
     const t = mu && mu.totalUsage;
     if (!t) break; // 查不到就不硬造,下次刷新再试
     const { calls, tokens } = peakOf(mu);
-    records.push({
+    out.push(JSON.stringify({
       cycleStart: start, cycleEnd: end,
       calls: Number(t.totalModelCallCount) || 0,
       tokens: Number(t.totalTokensUsage) || 0,
       peakCalls: calls, peakTokens: tokens,
-      recordedAt: Date.now(),
-    });
+      recordedAt: nowMs,
+    }));
   }
-  if (records.length) {
-    fs.writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  if (out.length) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // 旧文件末尾缺换行(上次写入被截断)时先补一个:新记录另起一行,残缺的旧行原样留着
+    fs.appendFileSync(file, (raw && !raw.endsWith('\n') ? '\n' : '') + out.join('\n') + '\n');
   }
+  return { appended: out.length };
 }
 
 // ---------- 本机消耗:解析本地 rollout 的模型 I/O 日志(账号级之外的机器视角) ----------
@@ -954,38 +973,46 @@ function localUsageTodayFromRollout(nowMs, rolloutDir) {
 }
 
 // ---------- 本机生成速度:同源 rollout 日志,不依赖任何外部服务 ----------
-// 取最近活跃会话文件里的 N 次已完成调用,算 输出tokens/durationMs 的中位速度与缓存命中率。
-// 跨所有会话统计,是"本机当前速度";JSONL 没有首字延迟,所以是含预填充口径,比纯解码偏低属正常。
+// 只读最近改动的有限几个会话文件(控制读盘量),在它们覆盖的范围内按**请求完成时间**统一取最近 N 次
+// 已完成调用,算 输出tokens/durationMs 的中位速度与缓存命中率——速度与缓存用同一批样本。
+// 这是"本机近期速度"的近似:文件数有上限,不代表整机全部历史;多个会话混在一起,不能拿它比较
+// 不同线路/模型的快慢。JSONL 没有首字延迟,所以是含预填充口径,比纯解码偏低属正常。
+const SPEED_RECENT_FILES = 8;
 export function localSpeedRecent(nowMs, rolloutDir, window = 10) {
   const rdir = rolloutDir || path.join(os.homedir(), '.zcode', 'cli', 'rollout');
   let files = [];
   try {
     files = fs.readdirSync(rdir).filter((f) => /^model-io-sess_.*\.jsonl$/.test(f))
       .map((f) => ({ f, m: fs.statSync(path.join(rdir, f)).mtimeMs }))
-      .sort((a, b) => b.m - a.m).slice(0, 8).map((x) => x.f); // 最近活跃的会话文件优先
+      .sort((a, b) => b.m - a.m).slice(0, SPEED_RECENT_FILES).map((x) => x.f); // 最近改动的会话文件优先
   } catch { return null; }
-  const perFile = []; // 每个文件内的行是时间升序;文件按活跃度新→旧排
-  let cacheRead = 0, input = 0;
+  const recs = []; // 每条已完成调用一项:完成时刻 / 速度 / 输入 / 缓存命中
   for (const f of files) {
     let lines;
     try { lines = fs.readFileSync(path.join(rdir, f), 'utf8').split('\n'); } catch { continue; }
-    const rates = [];
     for (const line of lines) {
       if (!line.includes('"durationMs":')) continue;
       const dur = Number((line.match(/"durationMs":(\d+)/) || [])[1]);
       const outp = Number((line.match(/"outputTokens":(\d+)/) || [])[1]);
-      if (!dur || !outp) continue; // 无用量或无耗时(中断/失败)的请求
-      rates.push(outp / (dur / 1000));
-      cacheRead += Number((line.match(/"cacheReadTokens":(\d+)/) || [])[1]) || 0;
-      input += Number((line.match(/"inputTokens":(\d+)/) || [])[1]) || 0;
+      const at = Date.parse((line.match(/"completedAt":"([^"]+)"/) || [])[1]);
+      if (!dur || !outp || !Number.isFinite(at)) continue; // 无完成时间/无用量/无耗时(中断/失败)的请求
+      recs.push({
+        at,
+        rate: outp / (dur / 1000),
+        input: Number((line.match(/"inputTokens":(\d+)/) || [])[1]) || 0,
+        cacheRead: Number((line.match(/"cacheReadTokens":(\d+)/) || [])[1]) || 0,
+      });
     }
-    if (rates.length) perFile.push(rates.reverse()); // 倒序:每文件最新的样本排前面
   }
-  const recent = perFile.flat().slice(0, window); // flat 后就是"最新优先",取前 window 条 = 最近 N 次调用
+  // 全局按完成时间新→旧(sort 稳定:同一时刻保持"会话文件新→旧、文件内后→先"的既有顺序),再取前 window 条
+  recs.sort((a, b) => b.at - a.at);
+  const recent = recs.slice(0, window);
   if (!recent.length) return null;
-  recent.sort((a, b) => a - b);
-  const mid = Math.floor(recent.length / 2);
-  const median = recent.length % 2 ? recent[mid] : (recent[mid - 1] + recent[mid]) / 2;
+  const rates = recent.map((r) => r.rate).sort((a, b) => a - b);
+  const mid = Math.floor(rates.length / 2);
+  const median = rates.length % 2 ? rates[mid] : (rates[mid - 1] + rates[mid]) / 2;
+  const input = recent.reduce((s, r) => s + r.input, 0);
+  const cacheRead = recent.reduce((s, r) => s + r.cacheRead, 0);
   return { samples: recent.length, medianRate: Math.round(median), cacheHitRate: input > 0 ? cacheRead / input : null };
 }
 
@@ -1004,10 +1031,16 @@ function sessionInjectEnabled() {
 // 与输入框状态条(api-quota)同源同口径,数字会一致。纯解码 = 输出tokens / (总时长 - 首字延迟),
 // 剔除等首字的时间,反映模型真实吐字吞吐(含预填充口径会被首字延迟摊薄,显示偏低)。
 // node:sqlite 需 Node ≥22.5;低版本或库打开失败时返回 null(悬浮窗回退 JSONL 的含预填充口径)。
-export async function localSqliteStats(limit = 10) {
+// 样本是跨会话的最近 N 条,三项指标的样本条件各自独立:缓存按全部样本;首字只要测到了就算
+// (总时长 = 首字 = 整包一次到达,是有效延迟);解码必须留有吐字时间(否则除零)。没测到首字
+// (time_to_first_token_ms 为空:纯工具调用/出错的响应)的样本既不算首字也不算解码。
+// dbPath 供离线测试指向临时库;不传则读 ZCode 自己的用量库。
+export async function localSqliteStats(limit = 10, dbPath) {
   try {
     const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite'), { readOnly: true });
+    const file = dbPath || path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite');
+    if (dbPath !== undefined && !fs.existsSync(file)) return null; // 测试重定向:指向不存在的库时回退 JSONL
+    const db = new DatabaseSync(file, { readOnly: true });
     let rows;
     try {
       rows = db.prepare(
@@ -1016,8 +1049,8 @@ export async function localSqliteStats(limit = 10) {
          FROM model_usage
          WHERE output_tokens > 0 AND duration_ms > 0
            AND COALESCE(query_source, '') <> 'session_title'
-         ORDER BY started_at DESC LIMIT ?`
-      ).all(limit);
+         ORDER BY started_at DESC LIMIT ?`)
+        .all(limit);
     } finally {
       db.close(); // 查询抛异常(表结构漂移/库被锁)也要释放句柄
     }
@@ -1025,10 +1058,8 @@ export async function localSqliteStats(limit = 10) {
     let cacheRead = 0, input = 0;
     for (const r of rows) {
       const out = Number(r.out), dur = Number(r.dur), ttft = Number(r.ttft);
-      if (ttft > 0 && dur > ttft) {
-        decodes.push(out / ((dur - ttft) / 1000));
-        ttfts.push(ttft);
-      }
+      if (ttft > 0 && ttft <= dur) ttfts.push(ttft);
+      if (ttft > 0 && dur > ttft) decodes.push(out / ((dur - ttft) / 1000));
       cacheRead += Number(r.cr) || 0;
       input += Number(r.inp) || 0;
     }
@@ -1041,12 +1072,15 @@ export async function localSqliteStats(limit = 10) {
     };
     const md = median(decodes);
     const mt = median(ttfts);
-    // 键集与 JSONL 回退口径(localSpeedRecent)保持一致,悬浮窗/调用方无需区分数据来源
+    // 键集与 JSONL 回退口径(localSpeedRecent)保持一致,悬浮窗/调用方无需区分数据来源;
+    // decodeSamples/ttftSamples 说明这两个中位数各基于几条样本(没测到首字的样本不参与)
     return {
       samples: rows.length,
       medianRate: null, // sqlite 口径不产含预填充速度,该键留空
       medianDecodeRate: md === null ? null : Math.round(md),
+      decodeSamples: decodes.length,
       medianTtftMs: mt === null ? null : Math.round(mt),
+      ttftSamples: ttfts.length,
       cacheHitRate: input > 0 ? cacheRead / input : null,
     };
   } catch { return null; }
@@ -1150,8 +1184,10 @@ async function main() {
           samples: ls.samples,
           medianRate: ls.medianRate ?? null,
           medianDecodeRate: ls.medianDecodeRate ?? null,
+          decodeSamples: ls.decodeSamples ?? null,
           cacheHitRate: ls.cacheHitRate ?? null,
           medianTtftMs: ls.medianTtftMs ?? null,
+          ttftSamples: ls.ttftSamples ?? null,
         }
       : null;
     // 燃尽预测:基于采样文件里进行中的五小时窗口(采样关闭/数据不足时为 null,悬浮窗不显示)
