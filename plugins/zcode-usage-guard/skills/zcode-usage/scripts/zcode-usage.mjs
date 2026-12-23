@@ -818,21 +818,27 @@ function writeStateFile(quota, file) {
 
 // ---------- 周期历史:把每个已完成 5 小时周期的用量记进 JSONL ----------
 const qsRange = (startMs, endMs) => `?startTime=${encodeURIComponent(bjFmt(startMs))}&endTime=${encodeURIComponent(bjFmt(endMs))}`;
-// 口径(2026-12-21 用一台机器 442 个周期的真实记录,对照次日才稳定的官方逐时数据核对出来):
-//  1. 官方逐时数字当天不稳定:周期刚结束时的读数有 5% 比窗口内的逐小时之和低一成以上(个别周期整个读到 0),
-//     之后几小时内还会变,过了北京时间零点才定稿。所以**次日记账**:只记结束在今天零点之前的周期,
-//     零点后 10 分钟内先不记。
-//  2. 区间查询按整小时桶返回,startTime / endTime 所在的桶整个计入:拿 totalUsage 当周期用量,会把
-//     末端那一个小时(下一个周期的开头)整个带上。所以不用 totalUsage,自己挑桶:与窗口重叠过半的
-//     小时桶才计入(边界上半小时内的出入是逐时数据的固有粒度)。
+// 口径(2026-12-21 用一台机器的真实记录核对出来。样本口径:清理前的 843 行按末端 60 秒归组是 442 个周期,
+// 其中 420 个能与账本里次日导出的官方逐时数据对账,251 个在周期结束 5 分钟内有读数):
+//  1. 官方逐时数字当天不稳定:那 251 个刚结束时的读数里,13 个(5%)比窗口内逐小时之和低一成到四成,
+//     当天晚些时候再查还会变。所以**次日记账**:窗口要用的最后一个小时桶所在的北京日过完、再过
+//     HISTORY_DAY_LAG_MS 才去记。那只是最早重试时点,不是官方已定稿的保证(旁证只有一个:账本
+//     00:14 导出的某天 23 时桶,次日晚上重查数值一致)。
+//  2. 区间查询按整小时桶返回:startTime / endTime 所在的桶整个计入(末端正好在整点时也含那一桶),
+//     零用量的小时以 0 桶原样出现、不省略。拿 totalUsage 当周期用量,会把末端那一个小时(下一个周期的
+//     开头)整个带上。所以不用 totalUsage,自己挑桶:桶的中点落在窗口 [起点, 末端) 内才计入——正好
+//     重叠半小时的桶只归后一个窗口;边界上半小时内的出入是逐时数据的固有粒度。
 //  3. 5 小时窗口从重置后的首次请求开始计时,不是固定网格:首次请求晚几秒,窗口末端就漂几秒(27% 的
 //     周期如此);闲置后恢复则漂几分钟到几小时。窗口存续期间官方给的 nextResetTime 才是准确边界——
-//     每次刷新把它记进 <file>.windows.json,只用它;按 nextReset − k×周期 反推的窗口只是近似,闲置后
-//     恢复时会和上一个真实窗口大面积重叠,0.5.6 起不再反推(与采样历史一样:没观测到的就是没有记录)。
-const HISTORY_DAY_LAG_MS = 10 * 60_000;
-const HISTORY_TOLERANCE_MS = 60_000; // 末端相差不到 1 分钟的两次观测视为同一周期
-const HISTORY_MAX_WINDOWS = 12; // 旁路文件最多留这么多条待记的窗口
-const HISTORY_GIVE_UP_MS = 7 * 24 * 3600_000; // 结束超过这么久还没记成的窗口放弃(接口一直查不到)
+//     每次刷新把它记进 <file>.windows.json,同一周期以最后看到的为准;按 nextReset − k×周期 反推的
+//     窗口只是近似,闲置后恢复时会和上一个真实窗口大面积重叠,0.5.6 起不再反推(与采样历史一样:
+//     没观测到的就是没有记录)。
+const HISTORY_DAY_LAG_MS = 30 * 60_000; // 最早重试时点:要用的最后一个小时桶所在日结束后至少再等这么久
+const HISTORY_TOLERANCE_MS = 60_000; // 末端相差不到 1 分钟的两次观测视为同一周期(只用于判重)
+const HISTORY_MAX_WINDOWS = 40; // 旁路文件最多留这么多条待记的窗口(7 天最多约 34 个,单账户够用);触顶让位的写进 <file>.dropped.jsonl
+const HISTORY_GIVE_UP_MS = 7 * 24 * 3600_000; // 结束超过这么久还没记成的窗口放弃,同样写进 dropped
+const HISTORY_RETRY_MIN_MS = 15 * 60_000; // 没记成的窗口退避重试:15 分钟起、每次翻倍、封顶 6 小时
+const HISTORY_RETRY_MAX_MS = 6 * 3600_000;
 
 /** 官方逐时标签('YYYY-MM-DD HH:00',北京时间)→ 该小时桶起点的 epoch ms;畸形返回 NaN */
 function hourBucketMs(label) {
@@ -841,34 +847,67 @@ function hourBucketMs(label) {
   const h = Number(s.slice(11, 13));
   return y && mo && d && h >= 0 && h <= 23 ? Date.UTC(y, mo - 1, d, h) - BJ_OFFSET_MS : NaN;
 }
+const hourFloorBj = (ms) => Math.floor((ms + BJ_OFFSET_MS) / 3600_000) * 3600_000 - BJ_OFFSET_MS;
+/** 窗口 [起点, 末端) 里最后一个会计入的小时桶(按 windowUsage 的中点规则);由它决定要等哪一天的数据 */
+const lastCountedHour = (endMs) => hourFloorBj(endMs - 1800_000 - 1);
 
-/** 区间响应里与窗口 [startMs, endMs) 重叠过半的小时桶之和 → { calls, tokens, peakCalls, peakTokens }。
- *  响应可能带着窗口之外的桶(区间两端的桶整个计入;当天的区间还会截到当前时刻),挑桶后不受影响。
- *  高峰(工作日 14–18 时)只在选中的桶里算;逐时序列缺失返回 null(调用方退回 totalUsage)。 */
-export function windowUsage(mu, startMs, endMs) {
-  const labels = mu?.x_time;
-  if (!Array.isArray(labels) || !Array.isArray(mu.tokensUsage)) return null;
-  const out = { calls: 0, tokens: 0, peakCalls: 0, peakTokens: 0 };
-  for (let i = 0; i < labels.length; i++) {
+/** 一次区间响应能不能当定稿用:能返回 null,不能返回原因。区间接口按整小时桶返回——两端的桶整个
+ *  计入、零用量的小时以 0 桶原样出现(2026-12-21 实测),所以响应必须恰好是 [起点所在小时 … 末端所在
+ *  小时] 这些桶:三个数组等长,标签齐全、不重复、不多出来,次数与 token 各自的逐时之和都等于
+ *  totalUsage。只核对长度和总量还不够——少一个桶时数组和总量会一起少算,照样对得上。
+ *  每个格子和两个总量都必须原样是非负整数:null、空串、布尔、数字字符串、负数、小数一律不当数
+ *  (实测官方对零用量的小时返回的就是数字 0,没有「null 表示零」这回事——未知就是未知,不猜)。
+ *  'shape' = 缺字段 / 长度不一 / 没有总量 / 格子或总量不是非负整数,'labels' = 缺桶、重复、多出来或
+ *  畸形标签,'totals' = 对不上。未知不是 0,缺的桶也不是 0。 */
+const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
+export function hourlyProblem(mu, startMs, endMs) {
+  const labels = mu?.x_time, tok = mu?.tokensUsage, call = mu?.modelCallCount;
+  if (!Array.isArray(labels) || !Array.isArray(tok) || !Array.isArray(call)) return 'shape';
+  const totalTok = mu.totalUsage?.totalTokensUsage, totalCall = mu.totalUsage?.totalModelCallCount;
+  if (!isCount(totalTok) || !isCount(totalCall)) return 'shape';
+  const first = hourFloorBj(startMs), last = hourFloorBj(endMs);
+  const n = (last - first) / 3600_000 + 1;
+  if (labels.length !== n || tok.length !== n || call.length !== n) return 'labels';
+  const seen = new Set();
+  for (let i = 0; i < n; i++) {
     const b = hourBucketMs(labels[i]);
-    if (!Number.isFinite(b)) continue;
-    if (Math.min(b + 3600e3, endMs) - Math.max(b, startMs) < 1800e3) continue; // 在窗口内不足半小时
+    if (!(b >= first && b <= last) || seen.has(b) || labels[i] !== bjFmt(b).slice(0, 13) + ':00') return 'labels';
+    seen.add(b);
+    if (!isCount(tok[i]) || !isCount(call[i])) return 'shape';
+  }
+  const sum = (a) => a.reduce((s, v) => s + v, 0);
+  return sum(call) === totalCall && sum(tok) === totalTok ? null : 'totals';
+}
+
+/** 区间响应里中点落在窗口 [startMs, endMs) 内的小时桶之和 → { calls, tokens, peakCalls, peakTokens }。
+ *  响应不完整或自相矛盾时返回 null,由调用方留到下次再查。正好压在末端上的桶(重叠整半小时)
+ *  归下一个窗口。高峰(工作日 14–17 点桶)只在选中的桶里算。 */
+export function windowUsage(mu, startMs, endMs) {
+  if (hourlyProblem(mu, startMs, endMs)) return null;
+  const out = { calls: 0, tokens: 0, peakCalls: 0, peakTokens: 0 };
+  for (let i = 0; i < mu.x_time.length; i++) {
+    const mid = hourBucketMs(mu.x_time[i]) + 1800_000;
+    if (mid < startMs || mid >= endMs) continue; // 桶的中点不在窗口里
     const t = Number(mu.tokensUsage[i]) || 0;
-    const c = Number(mu.modelCallCount?.[i]) || 0;
+    const c = Number(mu.modelCallCount[i]) || 0;
     out.tokens += t;
     out.calls += c;
-    if (isPeakHourLabel(labels[i])) { out.peakTokens += t; out.peakCalls += c; }
+    if (isPeakHourLabel(mu.x_time[i])) { out.peakTokens += t; out.peakCalls += c; }
   }
   return out;
 }
 
 /** 记账已完成周期的模型用量到 JSONL。
- *  窗口来源只有一处:窗口进行期间每次刷新观测到的 nextResetTime(记在 <file>.windows.json,窗口存续
- *  期间这个值不变)。窗口结束且过了零点后的结账时点才记,每个周期只落一次盘:判重按周期末端对全文件
+ *  窗口来源只有一处:窗口进行期间每次刷新观测到的 nextResetTime(记在 <file>.windows.json;同一周期
+ *  以最后看到的为准——重置后官方先报一个名义窗口,首次请求一到就换锚)。窗口结束、且它要用的最后一个
+ *  小时桶所在的北京日再过 HISTORY_DAY_LAG_MS 之后才记,每个周期只落一次盘:判重按周期末端对全文件
  *  进行、带 1 分钟容差(末端会漂几秒;文件可能是旧→新、新→旧甚至带重复)。只追加,不改写既有内容。
- *  重置后官方先报一个名义窗口、首次请求一到就换锚,两个窗口重叠 4 个多小时:被更晚观测到的窗口
- *  盖住的那个不记。查询失败:已查到的照常落盘,其余(含更新的)留在旁路文件里下次刷新再试。
- *  opts.nowMs / opts.fetcher 供离线测试注入;返回 { appended, waiting }。 */
+ *  只认完整、自洽的逐时数据(hourlyProblem):缺字段、缺桶、对不上都留到下次刷新再试,不拿 totalUsage
+ *  顶替,也不把未知当 0;一个窗口没记成不挡别的。完整但全为 0 的响应隔天复核一次再记(观测到的窗口
+ *  至少有起步的那一次请求,刚过结账时点的 0 更可能是还没出数)。被更晚观测到的窗口盖住的那个不记。
+ *  没记成的窗口按退避重试;被盖住的从旁路文件移走,结束超过 7 天放弃,待记的超过 40 条时最旧的让位
+ *  ——三种都各写一行到 <file>.dropped.jsonl,不静默淘汰。opts.nowMs / opts.fetcher 供离线测试注入;
+ *  返回 { appended, waiting }。 */
 export async function recordHistory(quota, file, opts = {}) {
   const l = (quota.limits || []).find((x) => x.type !== 'TIME_LIMIT' && x.unit === 3);
   if (!l || !(Number(l.nextResetTime) > 0)) return { appended: 0, waiting: 0 };
@@ -887,39 +926,58 @@ export async function recordHistory(quota, file, opts = {}) {
   }
   // 待记的窗口:上次留下的 + 当前进行中的(末端 = 官方给的下次重置时刻)
   const windowsFile = `${file}.windows.json`;
-  const windows = (readJson(windowsFile) || [])
-    .filter((w) => Number(w?.cycleStart) > 0 && Number(w?.cycleEnd) > 0 && Number(w.cycleEnd) > nowMs - HISTORY_GIVE_UP_MS);
-  if (nextReset > nowMs && !windows.some((w) => near(w.cycleEnd, nextReset))) {
-    windows.push({ cycleStart: nextReset - cycleMs, cycleEnd: nextReset });
+  const dropped = [];
+  const windows = [];
+  const prev = readJson(windowsFile);
+  for (const w of Array.isArray(prev) ? prev : []) {
+    if (!(Number(w?.cycleStart) > 0 && Number(w?.cycleEnd) > 0)) continue;
+    if (Number(w.cycleEnd) > nowMs - HISTORY_GIVE_UP_MS) windows.push(w);
+    else dropped.push({ ...w, reason: 'expired' });
+  }
+  if (nextReset > nowMs) {
+    const cur = windows.find((w) => near(Number(w.cycleEnd), nextReset));
+    if (cur) { cur.cycleStart = nextReset - cycleMs; cur.cycleEnd = nextReset; } // 同一周期:以最后看到的为准
+    else windows.push({ cycleStart: nextReset - cycleMs, cycleEnd: nextReset });
   }
   windows.sort((a, b) => a.cycleEnd - b.cycleEnd);
-  const dayStart = bjDayStartMs(nowMs);
-  const due = (end) => nowMs >= dayStart + HISTORY_DAY_LAG_MS && end < dayStart; // 次日记账
-  const todo = [];
+  // 次日记账:要用的最后一个小时桶所在的北京日过完,再等一段最早重试时点
+  const settleAt = (end) => bjDayStartMs(lastCountedHour(end)) + 24 * 3600_000 + HISTORY_DAY_LAG_MS;
   const waiting = [];
+  const todo = [];
   for (let i = 0; i < windows.length; i++) {
     const w = windows[i];
     const end = Number(w.cycleEnd);
-    if (!due(end)) { waiting.push(w); continue; } // 还没结束,或今天才结束:等次日
+    if (end > nowMs || nowMs < settleAt(end)) { waiting.push(w); continue; } // 还没结束,或要用的数据所在的北京日还没过
     const next = windows[i + 1];
-    if (next && end > Number(next.cycleStart) + HISTORY_TOLERANCE_MS) continue; // 已换锚:那个更晚观测到的窗口会记
+    if (next && end > Number(next.cycleStart) + HISTORY_TOLERANCE_MS) { dropped.push({ ...w, reason: 'superseded' }); continue; } // 已换锚:那个更晚观测到的窗口会记,这条移走
     if (recorded.some((e) => near(e, end))) continue; // 已记过(末端漂了几秒的也算)
+    if (Number(w.retryAt) > nowMs) { waiting.push(w); continue; } // 上次没记成,退避中
     todo.push(w);
   }
+  const defer = (w, why, retryAt) => {
+    w.tries = (Number(w.tries) || 0) + 1;
+    w.why = why;
+    w.retryAt = retryAt ?? nowMs + Math.min(HISTORY_RETRY_MIN_MS * 2 ** (w.tries - 1), HISTORY_RETRY_MAX_MS);
+    waiting.push(w);
+  };
   const out = [];
-  for (let i = 0; i < todo.length; i++) {
-    const w = todo[i];
+  for (const w of todo) {
     const start = Number(w.cycleStart), end = Number(w.cycleEnd);
     const mu = await (opts.fetcher || get)('/api/monitor/usage/model-usage' + qsRange(start, end)).catch(() => null);
-    const t = mu && mu.totalUsage;
-    if (!t) { waiting.push(...todo.slice(i)); break; } // 查不到就不硬造:这个和比它新的都留到下次刷新
-    const wu = windowUsage(mu, start, end)
-      || { calls: Number(t.totalModelCallCount) || 0, tokens: Number(t.totalTokensUsage) || 0, peakCalls: 0, peakTokens: 0 };
-    out.push(JSON.stringify({
-      cycleStart: start, cycleEnd: end,
-      calls: wu.calls, tokens: wu.tokens, peakCalls: wu.peakCalls, peakTokens: wu.peakTokens,
-      recordedAt: nowMs,
-    }));
+    const problem = mu ? hourlyProblem(mu, start, end) : 'error';
+    if (problem) { defer(w, problem); continue; } // 查不到、缺字段、缺桶、对不上:留到下次再查,不硬造
+    const wu = windowUsage(mu, start, end);
+    const zeroChecked = w.zeroAt && bjDayStartMs(nowMs) > bjDayStartMs(Number(w.zeroAt));
+    if (wu.calls || wu.tokens || zeroChecked) {
+      out.push(JSON.stringify({
+        cycleStart: start, cycleEnd: end,
+        calls: wu.calls, tokens: wu.tokens, peakCalls: wu.peakCalls, peakTokens: wu.peakTokens,
+        recordedAt: nowMs,
+      }));
+      continue;
+    }
+    if (!w.zeroAt) w.zeroAt = nowMs;
+    defer(w, 'zero', bjDayStartMs(nowMs) + 24 * 3600_000 + HISTORY_DAY_LAG_MS); // 次日结账时点后复核一次
   }
   if (out.length) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -928,13 +986,26 @@ export async function recordHistory(quota, file, opts = {}) {
   }
   // 只留下还没记成的(最多留最新的几条),先写临时文件再改名,旁路文件不会被读到一半
   waiting.sort((a, b) => a.cycleEnd - b.cycleEnd);
-  const kept = JSON.stringify(waiting.slice(-HISTORY_MAX_WINDOWS));
+  if (waiting.length > HISTORY_MAX_WINDOWS) {
+    dropped.push(...waiting.slice(0, waiting.length - HISTORY_MAX_WINDOWS).map((w) => ({ ...w, reason: 'overflow' })));
+  }
+  const kept = waiting.slice(-HISTORY_MAX_WINDOWS);
+  if (dropped.length) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      // 放弃的窗口留一行:哪个窗口、为什么(why = 最后一次没记成的原因)、试了几次
+      fs.appendFileSync(`${file}.dropped.jsonl`, dropped.map((w) => JSON.stringify({
+        cycleStart: Number(w.cycleStart), cycleEnd: Number(w.cycleEnd), reason: w.reason,
+        why: w.why || null, tries: Number(w.tries) || 0, droppedAt: nowMs,
+      })).join('\n') + '\n');
+    } catch { /* 丢弃记录写不进去也不影响主流程 */ }
+  }
   try {
     fs.mkdirSync(path.dirname(windowsFile), { recursive: true });
-    fs.writeFileSync(`${windowsFile}.tmp`, kept);
+    fs.writeFileSync(`${windowsFile}.tmp`, JSON.stringify(kept));
     fs.renameSync(`${windowsFile}.tmp`, windowsFile);
   } catch { /* 旁路文件写不进去:退回按网格反推也没有更准,下次刷新重新观测即可 */ }
-  return { appended: out.length, waiting: waiting.length };
+  return { appended: out.length, waiting: kept.length };
 }
 
 // ---------- 本机消耗:解析本地 rollout 的模型 I/O 日志(账号级之外的机器视角) ----------
@@ -1183,7 +1254,7 @@ async function main() {
   if (asHook && !sessionInjectEnabled()) return;
 
   // 周期历史:--history <jsonl> 时每次刷新记下官方给的当前窗口(只写旁路文件,不发请求),
-  // 窗口结束且过了零点后的结账时点才记账(那时每个窗口发一次请求);口径见 recordHistory
+  // 窗口结束、要用的数据所在的北京日过完后的结账时点才记账(那时才发请求,没记成的退避重试);口径见 recordHistory
   if (historyArg) {
     try {
       fs.mkdirSync(path.dirname(historyArg), { recursive: true });
